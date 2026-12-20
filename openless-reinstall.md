@@ -209,14 +209,18 @@ cat >> ~/.config/hypr/hyprland.lua << 'EOF'
 
 -- OpenLess: keep its settings window parked on a hidden special workspace so
 -- the dictation CLI (which force-spawns the window on every call in 2.0.4)
--- never flashes it over the current view. Peek at it with:
---   hyprctl dispatch togglespecialworkspace openless
+-- never flashes it over the current view. Alt + O shows/hides it (see
+-- bindings.lua); the window also opens there when launched from the tray.
 o.window("OpenLess", { workspace = "special:openless" })
 EOF
 hyprctl reload && hyprctl configerrors   # 均无报错
 ```
 
-> - 想打开设置界面时：`hyprctl dispatch togglespecialworkspace openless`（或托盘菜单操作后在隐藏工作区找窗口）。
+> - 打开/隐藏设置界面：**Alt + O**。绑定在 `~/.config/hypr/bindings.lua`：直接绑定
+>   `hl.dsp.workspace.toggle_special("openless")` dispatcher（注意：dispatcher 只能以
+>   「绑定对象」方式执行，运行时在函数里调用它或经 `hyprctl dispatch` 调它都是静默空操作）；
+>   另配一个 `workspace.special_active` 钩子，窗口进程被关闭后再按 Alt + O 会自动补种。
+>   托盘菜单打开的窗口同样落在隐藏工作区，按 Alt + O 即可看到。
 > - **不要 `pkill` ui-client 进程**：SIGTERM 会被主机视为窗口故障并连带退出（`UI window process failed: signal 15`）。关窗口只点 X（优雅）或 `hyprctl dispatch killwindow class:OpenLess`；重启整个应用用 `pkill -x openless`。
 > - 若想用其它键改 `dictationHotkey` 即可，fcitx5 conf 由应用自动推送，不要手改。但普通键（F9 等）走 SetCustomDictationTrigger 通道不生效，只有「挂空占位」用途可靠。
 
