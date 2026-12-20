@@ -16,6 +16,12 @@
 5. **模型与思考开关**：`MiniMax-M3.1-Flash` 强制 adaptive thinking——OpenLess 发 `thinking.type="disabled"` 会被拒（HTTP 400，错误码 2013）。`MiniMax-M3` 允许关闭思考。价格 M3.1-Flash 反而便宜一半（¥1/¥4 vs ¥2.1/¥8.4 每百万 tokens）。
 6. **fcitx5 退出时会回写覆盖** `~/.config/fcitx5/conf/*.conf`——改这些文件必须**先停 fcitx5 再改再启动**。
 7. OpenLess 的快捷键/听写热键真身存在 `~/.local/share/OpenLess/preferences.json`，fcitx5 的 `conf/openless.conf` 只是它推送的产物——**直接改 conf 无效，会被应用回写**。
+8. **2.0.4 (egui) 的听写触发只有 CLI toggle 一条完整通路**（2026-12-20 晚实测）：
+   - fcitx5 插件热键（`SetHotkeyRaw`，如 modifier(RightAlt)）只能**开始**录音——松开事件不转发、再次触发=取消会话，**永远无法完成转写**；
+   - 普通键（如 F9）走 `SetCustomDictationTrigger` 通道，注册返回成功但 **grab 完全失效**（重启 fcitx5 也无效）；
+   - 主机无 D-Bus 接口、私有 socket 协议不可用、CLI 无 `--stop-dictation` 动词（只有 toggle/cancel）；
+   - CLI 每次调用都是 "launch intent"——必然 spawn 设置窗口进程并请求焦点（`spawned UI window process`）。
+   解法不是二选一，而是组合：**Omarchy 绑定走 CLI 完成听写 + Hyprland 窗口规则把设置窗口永久安置在隐藏 special 工作区**（进程常驻 → CLI 只复用不 spawn → 眼不见心不烦），见 §6。另注意：fcitx5 插件注册时若日志出现 `running addon lacks an optional extended hotkey method` 属正常（legacy 接口回退，正是上述限制的根源）。
 
 ## 1. 环境确认
 
@@ -181,31 +187,49 @@ hyprctl reload
 hyprctl binds | grep Alt_R    # 应出现 Start/Stop dictation (push-to-talk) 两条
 
 # 3) OpenLess 内部热键挪 F13（先停进程再改偏好，否则会被回写覆盖）
+#    注意：mode 必须是 toggle（CLI toggle 语义）；trigger 必须写 rightOption
+#    （f13 等非法值会触发应用规范化，把整个 hotkey 结构体重置回默认）
 pkill -x openless
 python3 - << 'PY'
 import json
 p = '/home/alis/.local/share/OpenLess/preferences.json'
 d = json.load(open(p))
 d['dictationHotkey'] = {'modifiers': [], 'primary': 'F13'}
-d['hotkey'] = {'keys': None, 'mode': 'hold', 'trigger': 'f13'}
+d['hotkey'] = {'keys': None, 'mode': 'toggle', 'trigger': 'rightOption'}
 json.dump(d, open(p, 'w'), ensure_ascii=False, indent=2)
 PY
-nohup openless >/dev/null 2>&1 &
+setsid nohup openless >/dev/null 2>&1 < /dev/null &
 grep "hotkey registration" ~/.local/share/OpenLess/logs/openless.log | tail -1
 # 应显示 dictation=F13
+
+# 4) 设置窗口安置到隐藏工作区（~/.config/hypr/hyprland.lua 末尾追加）
+#    CLI 每次 toggle 都会确保设置窗口存在并请求焦点；窗口进程常驻隐藏后
+#    CLI 只复用不再 spawn，听写期间完全无感
+cat >> ~/.config/hypr/hyprland.lua << 'EOF'
+
+-- OpenLess: keep its settings window parked on a hidden special workspace so
+-- the dictation CLI (which force-spawns the window on every call in 2.0.4)
+-- never flashes it over the current view. Peek at it with:
+--   hyprctl dispatch togglespecialworkspace openless
+o.window("OpenLess", { workspace = "special:openless" })
+EOF
+hyprctl reload && hyprctl configerrors   # 均无报错
 ```
 
-> 若想用其它键（如 F9 或组合键），改 preferences.json 的 `dictationHotkey` 即可，fcitx5 conf 由应用自动推送，不要手改。
+> - 想打开设置界面时：`hyprctl dispatch togglespecialworkspace openless`（或托盘菜单操作后在隐藏工作区找窗口）。
+> - **不要 `pkill` ui-client 进程**：SIGTERM 会被主机视为窗口故障并连带退出（`UI window process failed: signal 15`）。关窗口只点 X（优雅）或 `hyprctl dispatch killwindow class:OpenLess`；重启整个应用用 `pkill -x openless`。
+> - 若想用其它键改 `dictationHotkey` 即可，fcitx5 conf 由应用自动推送，不要手改。但普通键（F9 等）走 SetCustomDictationTrigger 通道不生效，只有「挂空占位」用途可靠。
 
 ## 7. 端到端验证清单
 
 ```bash
 hyprctl binds | grep Alt_R                                       # 两条 push-to-talk 绑定
 grep "hotkey registration" ~/.local/share/OpenLess/logs/openless.log | tail -1
+hyprctl clients -j | grep -A1 OpenLess                           # 窗口应在 special:openless 工作区
 tail -f ~/.local/share/OpenLess/logs/openless.log                # 实时观察
 ```
 
-实测：文本框内按住右 Alt 说中文 → 松开 → 润色文字落位。日志应依次出现
+实测：文本框内按住右 Alt 说中文 → 松开 → 润色文字落位，**全程无设置窗口、不抢焦点**（日志里不应出现新的 `spawned UI window process`）。日志应依次出现
 `[dictation] start … asr=minimax` → `polish … provider=minimax model=MiniMax-M3` →
 `insert_final result=Ok(Inserted)` → `outcome=Completed`。
 
@@ -245,3 +269,7 @@ python3 -m json.tool ~/.local/share/OpenLess/credential-metadata.json   # 渠道
 | key 粘贴/输入错乱 | egui Wayland 剪贴板 + 键盘注入丢字 | 密钥库直写法（§5）或 CommitText |
 | 右 Alt 拉起 Superwhisper | `defaults/dictation` 指向 superwhisper | 改为 `openless` + `hyprctl reload` |
 | 录音松开不停 | Hyprland 跳过松开事件 | 再按一次右 Alt 即停 |
+| 听写时设置窗口弹出/抢焦点 | `hyprland.lua` 的 `o.window("OpenLess", …)` 规则丢失，或窗口不在隐藏工作区 | 恢复规则 → `pkill -x openless` 重启（spawn 时才应用规则） |
+| 想打开设置界面但窗口"消失" | 窗口被安置在 `special:openless` 隐藏工作区 | `hyprctl dispatch togglespecialworkspace openless` |
+| 改完 preferences 后 hotkey 结构体被重置 | `hotkey.trigger` 写了非法值（如 f13），应用启动时规范化回默认 | trigger 保持 `rightOption`，只改 `mode`；或直接用 GUI 改 |
+| 插件热键能开始录音但无法结束 | fcitx5 legacy 接口不转发松开事件，再次触发=取消（2.0.4 固有缺陷） | 听写必须走 Omarchy 绑定 + CLI（§6 方案），插件热键只用于挂空占位 |
